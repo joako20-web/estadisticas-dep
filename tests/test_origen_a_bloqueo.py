@@ -144,3 +144,85 @@ def test_web_cambiada_no_bloquea_las_actas_en_pdf(tmp_path, monkeypatch):
         pass
     except origen_a.AccesoRestringido:
         pass
+
+
+class _SinRespuesta(_Sesion):
+    """La web no contesta: cada petición agota su espera en un reloj simulado."""
+
+    def __init__(self, reloj):
+        self.reloj, self.llamadas = reloj, 0
+
+    def get(self, *a, timeout, **k):
+        self.llamadas += 1
+        self.reloj[0] += max(timeout)
+        raise requests.ReadTimeout("simulado")
+
+    post = get
+
+
+def _web_caida(tmp_path, monkeypatch):
+    reloj = [100_000.0]
+    monkeypatch.setattr(origen_a.time, "monotonic", lambda: reloj[0])
+    monkeypatch.setattr(origen_a.time, "sleep", lambda s: reloj.__setitem__(0, reloj[0] + s))
+    c = _cliente(tmp_path, 200)
+    c.sesion = _SinRespuesta(reloj)
+    return c, reloj
+
+
+def test_web_caida_no_se_espera_en_cada_peticion(tmp_path, monkeypatch):
+    import pytest
+
+    c, reloj = _web_caida(tmp_path, monkeypatch)
+    antes = reloj[0]
+    for g in range(30):
+        with pytest.raises(requests.RequestException):
+            c.competicion(g)
+    assert c.sesion.llamadas == 2 and reloj[0] - antes < 90  # solo espera la primera
+    reloj[0] += 200  # pasado el rato, se vuelve a probar
+    c.sesion = _Sesion(200)
+    monkeypatch.setattr(c, "_pedir_api_una", lambda *a: b'{"partidos": []}')
+    assert c.competicion(1).partidos == [] and not c._caidas
+
+
+def test_web_caida_usa_lo_guardado_sin_esperar(tmp_path, monkeypatch):
+    import gzip
+
+    c, reloj = _web_caida(tmp_path, monkeypatch)
+    for g in range(5):
+        (tmp_path / f"{c._clave_api('torneo', {'id': g})}.html.gz").write_bytes(gzip.compress(b'{"partidos": []}'))
+    antes = reloj[0]
+    for g in range(5):
+        assert c.competicion(g).partidos == []
+    assert reloj[0] - antes < 90
+
+
+def test_resultados_en_directo_no_dejan_al_bot_sin_atender(tmp_path, monkeypatch):
+    from datosdep import directo
+
+    c, reloj = _web_caida(tmp_path, monkeypatch)
+    antes = reloj[0]
+    directo.comprobar(None, {"chat_id": 1, "finales2": []}, c)
+    assert reloj[0] - antes < 30
+
+
+def test_resultados_en_directo_con_web_lenta_siguen_en_la_proxima(tmp_path, monkeypatch):
+    from datosdep import directo
+    from datosdep.models import Competicion
+
+    c, reloj = _web_caida(tmp_path, monkeypatch)
+    monkeypatch.setattr(directo, "_siguiente", 0)
+    monkeypatch.setattr(directo, "_ligas", lambda: [("dh_masc", "unico", i) for i in range(9)])
+    vistos = []
+
+    def lenta(id_grupo):
+        vistos.append(id_grupo)
+        reloj[0] += 20
+        return []
+
+    monkeypatch.setattr(c, "clasificacion", lenta)
+    monkeypatch.setattr(c, "competicion", lambda g: Competicion([], []))
+    for _ in range(3):
+        antes = reloj[0]
+        directo.comprobar(None, {"chat_id": 1, "finales2": []}, c)
+        assert reloj[0] - antes <= 60
+    assert vistos == list(range(9))  # entre las tres vueltas se miran todos

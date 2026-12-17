@@ -3,6 +3,7 @@ un partido termina, manda una historia 9:16 con el marcador y los anotadores."""
 from __future__ import annotations
 
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -14,6 +15,8 @@ from datosdep.scraper.origen_a import OrigenA, cliente_para
 
 ESPERA_ACTA_MIN = 40  # si el acta no cuadra, se espera esto antes de mandar solo el marcador
 MAX_RECORDADOS = 600
+MAX_REVISION_S = 45  # mientras revisa, el bot no atiende: lo que no dé tiempo se mira en la siguiente vuelta
+_siguiente = 0  # grupo por el que empieza la próxima revisión
 
 
 def _ligas() -> list[tuple[str, str, int]]:
@@ -76,11 +79,20 @@ def comprobar(tg, b: dict, cliente: OrigenA | None = None) -> int:
     vistos: dict = b.get("finales_vistos", {})
     ahora = datetime.now().timestamp()
     n = 0
-    for comp, grupo, id_grupo in _ligas():
+    global _siguiente
+    ligas = _ligas()
+    inicio = _siguiente % len(ligas) if ligas and not primera_vez else 0
+    empezado = time.monotonic()
+    for i, (comp, grupo, id_grupo) in enumerate(ligas[inicio:] + ligas[:inicio]):
+        if not primera_vez and time.monotonic() - empezado > MAX_REVISION_S:
+            _siguiente = inicio + i
+            print(f"resultados en directo: {i} de {len(ligas)} grupos en {MAX_REVISION_S} s; sigo en la próxima", flush=True)
+            break
         cli = cliente or cliente_para(cargar_config()["competiciones"][comp])
         try:
-            clasificacion = cli.clasificacion(id_grupo)
-            competicion = cli.competicion(id_grupo).filtrar(id_grupo, {f.equipo for f in clasificacion})
+            with cli.sin_insistir():
+                clasificacion = cli.clasificacion(id_grupo)
+                competicion = cli.competicion(id_grupo).filtrar(id_grupo, {f.equipo for f in clasificacion})
         except Exception:
             continue
         for p in competicion.partidos:

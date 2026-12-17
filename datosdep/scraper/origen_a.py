@@ -7,6 +7,7 @@ import json
 import os
 import re
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import requests
@@ -24,6 +25,11 @@ TTL_PAGINAS_S = 120  # las páginas que cambian se reutilizan 2 minutos
 RAIZ_DATOS = Path(__file__).resolve().parents[2] / "data"
 ESPERA_CAMBIO_S = 6 * 3600  # si la web redirige a otra versión, no se vuelve a probar hasta pasado un buen rato
 ESPERA_BLOQUEO_S = 3600  # tras un 403/429 no volvemos a pedir durante 1 hora (cada sondeo puede alargar el castigo)
+
+
+ESPERA_RED_S = (8, 30)  # segundos para conectar y para recibir la respuesta
+ESPERA_RED_RAPIDA_S = (6, 12)  # lo mismo para las tareas de fondo, que no deben parar al bot
+CAIDA_S = (120, 300, 900)  # si la web no contesta, cuánto se deja de preguntar (1.ª, 2.ª y siguientes veces seguidas)
 
 
 def temporada_actual_id() -> int:
@@ -67,6 +73,8 @@ class OrigenA:
         self._ilegible_hasta: dict[int, float] = {}
         self.actas_ilegibles: dict[int, str] = {}  # id de partido -> por qué no se pudo leer su acta (esta pasada)
         self.lento = False  # ritmo de 1,5 s entre peticiones (rellenar histórico de golpe)
+        self._caidas: dict[str, tuple[int, float]] = {}  # zona -> (fallos seguidos, instante hasta el que no se pregunta)
+        self._rapido = False  # tareas de fondo: un solo intento y esperas cortas
         self._token_valor: str | None = None  # clave temporal (12 h) que trae la página nueva
         self._token_caduca = 0.0
         self._equipos: dict[int, dict] = {}  # id de grupo -> {id de equipo: (nombre, escudo)}
@@ -91,6 +99,39 @@ class OrigenA:
         ahora = time.monotonic()
         if ahora < self._bloqueos.get("todo", 0) or ahora < self._bloqueos.get(self._zona(path), 0):
             raise AccesoRestringido(f"{path}: el origen A ha rechazado las peticiones; no se insiste hasta pasados unos minutos")
+
+    @contextmanager
+    def sin_insistir(self):
+        """Para las tareas de fondo: un intento por petición y esperas cortas, para no dejar al bot sin atender."""
+        antes, self._rapido = self._rapido, True
+        try:
+            yield self
+        finally:
+            self._rapido = antes
+
+    def _espera_red(self) -> tuple[int, int]:
+        return ESPERA_RED_RAPIDA_S if self._rapido else ESPERA_RED_S
+
+    def _max_intentos(self, e: Exception) -> int:
+        """Un corte se reintenta dos veces; si la web no contesta a tiempo, solo una (cada espera es larga)."""
+        if self._rapido:
+            return 1
+        return 2 if isinstance(e, requests.Timeout) else 3
+
+    def _comprobar_caida(self, path: str) -> None:
+        """Si la web acaba de no contestar, no se vuelve a esperar en cada petición: se usa ya lo guardado."""
+        if time.monotonic() < self._caidas.get(self._zona(path), (0, 0.0))[1]:
+            raise requests.ConnectionError("la web no contesta; se vuelve a probar en unos minutos")
+
+    def _anotar_caida(self, path: str, e: Exception) -> None:
+        if not isinstance(e, (requests.ConnectionError, requests.Timeout)):
+            return
+        zona = self._zona(path)
+        n = self._caidas.get(zona, (0, 0.0))[0] + 1
+        espera = CAIDA_S[min(n, len(CAIDA_S)) - 1]
+        self._caidas[zona] = (n, time.monotonic() + espera)
+        # sin el texto del error: llevaría la dirección de la web a un registro público
+        print(f"sin respuesta de la web ({zona}, {type(e).__name__}); no se pregunta en {espera} s", flush=True)
 
     def _cambiada(self, path: str, r: requests.Response) -> None:
         """La web redirige a una versión nueva: se avisa, no se guarda nada y se espera un buen rato."""
@@ -134,10 +175,11 @@ class OrigenA:
         self._esperar(self.lento or path.startswith("previo") or path == url_acta_pdf())
         for intento in range(3):
             try:
+                self._comprobar_caida(path)
                 # Las páginas del sitio no deben redirigir: si lo hacen, la web ha cambiado y lo que llegaría al
                 # seguirla (una aplicación de JavaScript) no es la página pedida ni se puede leer.
                 es_pagina = not path.startswith("http")
-                r = self.sesion.get(url, params=params, timeout=30, allow_redirects=redirecciones and not es_pagina)
+                r = self.sesion.get(url, params=params, timeout=self._espera_red(), allow_redirects=redirecciones and not es_pagina)
                 if r.status_code in (403, 429):
                     self._bloquear(path, r)  # sin reintentos: insistir solo empeora el bloqueo
                 if es_pagina and 300 <= r.status_code < 400:
@@ -148,12 +190,16 @@ class OrigenA:
                 if self.usar_cache and (viejo := self._leer_disco(clave)) is not None:
                     return viejo
                 raise
-            except requests.RequestException:
-                if intento == 2:
+            except requests.RequestException as e:
+                caida = time.monotonic() < self._caidas.get(self._zona(path), (0, 0.0))[1]
+                if caida or intento + 1 >= self._max_intentos(e):
+                    if not caida:
+                        self._anotar_caida(path, e)
                     if self.usar_cache and (viejo := self._leer_disco(clave)) is not None:
                         return viejo  # red caída o error del servidor: último dato guardado
                     raise
                 time.sleep(5 * (intento + 1))
+        self._caidas.pop(self._zona(path), None)
         self._ultima = time.monotonic()
         if guardar and self.usar_cache and (cachear or r.content):
             self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -187,7 +233,7 @@ class OrigenA:
             return self._token_valor
         self._comprobar_bloqueo("api/pagina")
         self._esperar(False)
-        r = self.sesion.get(f"{BASE}/maqueta/", timeout=30, allow_redirects=False)
+        r = self.sesion.get(f"{BASE}/maqueta/", timeout=self._espera_red(), allow_redirects=False)
         self._ultima = time.monotonic()
         if r.status_code in (403, 429):
             self._bloquear("api/pagina", r)
@@ -211,17 +257,22 @@ class OrigenA:
 
     def _pedir_api(self, tipo: str, params: dict, lenta: bool) -> bytes:
         """Con reintentos ante cortes de red o servidor caído (5 s, 10 s); nunca ante 403/429."""
+        self._comprobar_caida(f"api/{tipo}")
         for intento in range(3):
             try:
-                return self._pedir_api_una(tipo, params, lenta)
+                contenido = self._pedir_api_una(tipo, params, lenta)
+                self._caidas.pop("api", None)
+                return contenido
             except (requests.ConnectionError, requests.Timeout) as e:
                 error = e
             except requests.HTTPError as e:
                 if e.response is None or e.response.status_code < 500:
                     raise
                 error = e
-            if intento < 2:
-                time.sleep(5 * (intento + 1))
+            if intento + 1 >= self._max_intentos(error):
+                break
+            time.sleep(5 * (intento + 1))
+        self._anotar_caida(f"api/{tipo}", error)
         raise error
 
     def _pedir_api_una(self, tipo: str, params: dict, lenta: bool) -> bytes:
@@ -229,7 +280,7 @@ class OrigenA:
         for intento in range(2):  # la segunda vez, con clave nueva si la anterior había caducado
             self._esperar(lenta)
             r = self.sesion.post(
-                f"{BASE}/maqueta/json/beta.php", data={"tipo": tipo, **params}, timeout=30, allow_redirects=False,
+                f"{BASE}/maqueta/json/beta.php", data={"tipo": tipo, **params}, timeout=self._espera_red(), allow_redirects=False,
                 headers={"X-Client-Token": self._token(forzar=intento == 1), "Referer": f"{BASE}/maqueta/"})
             self._ultima = time.monotonic()
             if r.status_code == 403 and intento == 0 and "CLIENT_TOKEN_EXPIRED" in r.text:

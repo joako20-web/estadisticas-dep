@@ -1435,12 +1435,23 @@ def _cada_cuanto_directo() -> int:
     return 30 * 60
 
 
+LENTO_S = 10
+
+
 def _tarea(tg, nombre: str, funcion, *args, **kw) -> None:
     """Ejecuta una tarea del bucle sin que un fallo pare el bot; el dueño recibe el aviso (una vez al día)."""
+    empezado = time.monotonic()
     try:
         funcion(*args, **kw)
     except Exception as e:
         fallos.avisar(tg, e, nombre)
+    _anotar_lento(nombre, empezado)
+
+
+def _anotar_lento(que: str, empezado: float) -> None:
+    """Deja en el registro lo que tiene al bot ocupado más de la cuenta (sin datos de quien lo pide)."""
+    if (tardado := time.monotonic() - empezado) > LENTO_S:
+        print(f"lento: {que}, {tardado:.0f} s", flush=True)
 
 
 def _al_descartar_slide(tg):
@@ -1482,7 +1493,10 @@ def bucle(tg: Telegram, minutos: float) -> None:
                 _tarea(tg, "el aviso de actas ilegibles", _avisar_actas_ilegibles, tg, b, chat_id)
                 _tarea(tg, "la descarga nocturna de actas", precalentar.paso)  # un acta cada ~minuto como mucho
             espera = int(min(50, max(1, restante - 5)))
-            procesar(tg, tg.actualizaciones(b.get("offset", 0), espera))
+            nuevas = tg.actualizaciones(b.get("offset", 0), espera)
+            empezado = time.monotonic()
+            procesar(tg, nuevas)
+            _anotar_lento("atender lo pedido en Telegram", empezado)
         except Exception as e:  # nada de lo anterior debe parar el bot: aviso y sigue
             fallos.avisar(tg, e, "el bucle principal")
             time.sleep(5)
